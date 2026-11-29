@@ -67,7 +67,7 @@ Use `-n/--network NAME` to attach the jail to additional networks beyond the aut
 
 ## How it works
 
-On first run, `pi-jail` builds a Docker image from an embedded Dockerfile (Node.js LTS on Debian Trixie with `pi`, `gh`, and common CLI tools pre-installed) and bakes the docker shim in at `/usr/local/bin/docker`. Subsequent runs reuse the image. If you edit the script, the image is automatically rebuilt via `md5sum` change detection.
+On first run, `pi-jail` builds a Docker image from an embedded Dockerfile (Node.js LTS on Debian Trixie with `pi`, `gh`, and common CLI tools pre-installed) and bakes the docker shim in at `/usr/local/bin/docker`. The image also includes the `@zigai/pi-prompt-history` and `pi-vimmode` Pi packages. Subsequent runs reuse the image. If you edit the script, the image is automatically rebuilt via `md5sum` change detection.
 
 ## Prerequisites
 
@@ -122,6 +122,10 @@ pi-jail --rebuild
 
 If `--shell` is used while a jail container for the same working directory is already running, the script `docker exec`s into it rather than starting a new one.
 
+### Pi extensions
+
+The prompt-history and Vim-mode packages are preinstalled in the image. To enable them, add `"npm:@zigai/pi-prompt-history"` and `"npm:pi-vimmode"` to the `packages` array in `~/.pi/agent/settings.json`. If they're already configured, no change is needed. The bundled modal editor is no longer loaded automatically.
+
 ## Configuration
 
 ### API keys
@@ -167,6 +171,7 @@ The image ships with these CLI tools alongside `pi`:
 - `vim` — external editor
 - `shellcheck` — shell script linter
 - `fdfind` (also as `fd`) and `rg` — fast file and content search
+- `@zigai/pi-prompt-history` and `pi-vimmode` — Pi extensions
 - `gh` — GitHub CLI
 - `docker` CLI (shim-filtered) and `docker compose` plugin
 - `curl`, `gnupg`, `build-essential`
