@@ -67,7 +67,7 @@ Use `-n/--network NAME` to attach the jail to additional networks beyond the aut
 
 ## How it works
 
-On first run, `pi-jail` builds a Docker image from an embedded Dockerfile (Node.js LTS on Debian Bookworm with `pi`, `gh`, and common CLI tools pre-installed) and bakes the docker shim in at `/usr/local/bin/docker`. Pi's bundled Vim-like modal editor extension is copied to a stable image path and loaded automatically. Subsequent runs reuse the image. If you edit the script, the image is automatically rebuilt via `md5sum` change detection.
+On first run, `pi-jail` builds a Docker image from an embedded Dockerfile (Node.js LTS on Debian Bookworm with `pi`, `gh`, and common CLI tools pre-installed) and bakes the docker shim in at `/usr/local/bin/docker`. The image also includes the `@zigai/pi-prompt-history` and `pi-vimmode` Pi packages. Subsequent runs reuse the image. If you edit the script, the image is automatically rebuilt via `md5sum` change detection.
 
 ## Prerequisites
 
@@ -122,18 +122,9 @@ pi-jail --rebuild
 
 If `--shell` is used while a jail container for the same working directory is already running, the script `docker exec`s into it rather than starting a new one.
 
-### Vim-like prompt editing
+### Pi extensions
 
-The inline prompt editor loads pi's bundled modal editor extension automatically:
-
-- `Esc` switches from insert mode to normal mode
-- `i` switches to insert mode
-- `a` moves right and switches to insert mode
-- `h`, `j`, `k`, `l` move in normal mode
-- `0` and `$` move to the start and end of the line
-- `x` deletes the character under the cursor
-
-Pressing `Esc` while already in normal mode retains pi's normal abort behavior. This is a lightweight Vim-like editor, not a complete Vim implementation.
+The prompt-history and Vim-mode packages are preinstalled in the image. To enable them, add `"npm:@zigai/pi-prompt-history"` and `"npm:pi-vimmode"` to the `packages` array in `~/.pi/agent/settings.json`. If they're already configured, no change is needed. The bundled modal editor is no longer loaded automatically.
 
 ## Configuration
 
@@ -166,6 +157,7 @@ The image rebuilds automatically on the next run.
 | `$(pwd)` | same path | read-write | Current working directory (path-mirrored for `docker compose` compatibility) |
 | `~/.pi/agent` | same path | read-write | pi configuration, sessions, extensions, auth |
 | `~/oss/minimul-skills` | `~/.pi/agent/skills` | read-write | Shared host skills directory |
+| `~/.npm` | same path | read-write | npm cache for Pi package installs |
 | active context socket, e.g. `/run/user/1000/docker.sock` | `/var/run/docker.sock` | read-write | Rootless daemon socket, filtered by the in-container shim |
 
 All paths are mounted at their exact host paths. Under rootless Docker the container runs as uid 0, which the daemon's user namespace maps to your host uid, so mounted directories are always writable and files `pi` creates are owned by you. `HOME` is passed in explicitly so `pi` can locate `~/.pi/agent`.
@@ -178,7 +170,7 @@ The image ships with these CLI tools alongside `pi`:
 - `jq` — JSON processor
 - `vim` — external editor
 - `fdfind` (also as `fd`) and `rg` — fast file and content search
-- Pi's bundled Vim-like modal editor extension — inline prompt editing
+- `@zigai/pi-prompt-history` and `pi-vimmode` — Pi extensions
 - `gh` — GitHub CLI
 - `docker` CLI (shim-filtered) and `docker compose` plugin
 - `curl`, `gnupg`, `build-essential`
