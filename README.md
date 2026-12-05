@@ -172,8 +172,13 @@ The image ships with these CLI tools alongside `pi`:
 - `fdfind` (also as `fd`) and `rg` — fast file and content search
 - `@zigai/pi-prompt-history` and `pi-vimmode` — Pi extensions
 - `gh` — GitHub CLI
+- `mise` — runtime version manager, installed from its signed APT repository
 - `docker` CLI (shim-filtered) and `docker compose` plugin
 - `curl`, `gnupg`, `build-essential`
+
+The image includes prebuilt Ruby **4.0.10**. Run `ruby --version` in the jail; no `mise install` or shell activation is needed. Mise also recognizes the bundled Ruby as a system install.
+
+Ruby is downloaded in its own Docker build layer, before the shim and Pi package layers. `pi-jail --rebuild` reuses that layer when its cache is valid; `--no-cache` forces a fresh download.
 
 ## Testing compose integration
 

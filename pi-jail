@@ -1,6 +1,9 @@
 #!/bin/bash
 set -eo pipefail
 
+# Have Bash parse the launcher before running it so an in-place edit while
+# Docker is running cannot change the commands Bash reads after shutdown.
+{
 IMAGE_NAME="pi-jail"
 HOST_PWD="$(pwd)"
 SCRIPT_PATH="$(readlink -f "$0")"
@@ -226,6 +229,25 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | d
     && apt-get update \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
+
+# Install mise from its signed APT repository. Prefer prebuilt Ruby binaries.
+RUN curl -fsSL https://mise.jdx.dev/gpg-key.pub -o /etc/apt/keyrings/mise-archive-keyring.asc \
+    && chmod 0644 /etc/apt/keyrings/mise-archive-keyring.asc \
+    && echo "deb [signed-by=/etc/apt/keyrings/mise-archive-keyring.asc] https://mise.jdx.dev/deb stable main" > /etc/apt/sources.list.d/mise.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends mise \
+    && rm -rf /var/lib/apt/lists/*
+# Bake one prebuilt Ruby into a cacheable layer, independent of the runtime HOME.
+ARG RUBY_VERSION=4.0.10
+ENV MISE_RUBY_COMPILE=false \
+    MISE_SYSTEM_DATA_DIR=/usr/local/share/mise
+RUN MISE_DATA_DIR="$MISE_SYSTEM_DATA_DIR" MISE_CACHE_DIR=/tmp/mise-build-cache \
+        mise install "ruby@${RUBY_VERSION}" \
+    && rm -rf /tmp/mise-build-cache \
+    && mkdir -p /etc/mise \
+    && printf '[tools]\nruby = "%s"\n' "$RUBY_VERSION" > /etc/mise/config.toml
+ENV PATH="${MISE_SYSTEM_DATA_DIR}/installs/ruby/${RUBY_VERSION}/bin:${PATH}"
+RUN ruby --version
 
 # Move the real docker binary out of $PATH and install the filtering shim.
 RUN install -d /usr/local/libexec \
@@ -567,3 +589,4 @@ if [ "${RUN_RC:-0}" -ne 0 ]; then
     echo "pi container exited with status ${RUN_RC}" >&2
 fi
 exit "${RUN_RC:-0}"
+}
