@@ -1,233 +1,133 @@
 # pi-jail
 
-A single-file Bash launcher that runs the [`pi`](https://github.com/badlogic/pi-mono) coding agent CLI (`@earendil-works/pi-coding-agent`) inside a Docker sandbox. Node.js and npm dependencies stay off your host machine, and `pi` is scoped to the directory it was launched from — plus any `docker compose` project rooted in that same directory. It is built for **rootless Docker**: the daemon, the jail and everything `pi` can reach run as your own user, never as root.
+`pi-jail` runs the [Pi coding agent](https://github.com/badlogic/pi-mono) in a rootless Docker container from your current directory. Node.js, Ruby, and the bundled tools are installed in the image, not on your host. A new jail automatically joins the networks of running Docker Compose services for that directory.
 
-## Security model
+**The jail has full access to the selected rootless Docker daemon.** Compose network discovery is a convenience, not an access restriction. Use pi-jail for a trusted development workflow, not to run untrusted code.
 
-pi-jail requires a **rootless** Docker daemon (see [Rootless docker](#rootless-docker)). It mounts the socket of your active docker context into the jail container and replaces the in-container `docker` CLI with a **filtering shim** at `/usr/local/bin/docker`. The shim queries the daemon live and only permits operations against containers whose compose project `working_dir` label matches the directory from which pi-jail was launched. Host-wide operations (`run`, `create`, `build`, `network`, `volume`, `system`, `image`, …) are blocked outright.
+## Quick start
 
-The jail container itself runs with:
+You need Bash and a local rootless Docker daemon reachable over a Unix socket. The Docker Compose plugin on the host is optional unless you use the Compose examples.
 
-- a rootless daemon — every process `pi` starts is your uid on the host, including "root" inside the container (`/proc/self/uid_map` in the jail reads `0 <your uid> 1`)
-- `--cap-drop=ALL` — all Linux capabilities dropped, so that in-container root cannot chown, setuid, or bypass file modes
-- `--security-opt=no-new-privileges` — no privilege escalation
+```bash
+install -Dm755 pi-jail "$HOME/.local/bin/pi-jail"
+```
 
-### What the shim prevents
+Make sure `~/.local/bin` is on your `PATH`, then run from your project directory:
 
-| Attack vector | Protected? | How |
-|---|---|---|
-| `docker run -v /:/host` on the host daemon | ✅ | `run`/`create` are blocked commands |
-| Listing or exec-ing into unrelated host containers | ✅ | `docker ps` is force-filtered by compose project label; `exec`/`logs`/`inspect` verify every container arg is in scope |
-| Pulling/building arbitrary images | ✅ | `pull`/`push`/`build`/`image`/`save`/`load` blocked |
-| Managing host networks / volumes | ✅ | `network`/`volume`/`system` blocked |
-| `docker compose -f /elsewhere/docker-compose.yml` | ✅ | Compose project-scope-escape flags (`-f`, `-p`, `--project-directory`, `--env-file`) blocked |
-| Tamper with pi credentials | ⚠️ | `~/.pi/agent` is read-write (pi needs to write sessions & locks); protect `auth.json` with `chmod 600` on the host |
+```bash
+cd /path/to/project
+pi-jail
+```
 
-### Important caveat: this is a soft fence
+The first run builds an image for the project's Ruby version. Later runs reuse it unless the launcher has changed or you request a rebuild. You can also run `./pi-jail` directly from this checkout.
 
-The shim is a filter in front of the docker CLI, **not** a sandbox primitive. Anything inside the jail that can talk to `/var/run/docker.sock` directly (a `curl` to the Unix socket, a statically linked docker binary smuggled into the workspace, an MCP server with its own socket client) bypasses the shim entirely. Treat it as a guard rail for an obedient agent, not a boundary against an adversary with arbitrary code execution inside the jail.
+## Rootless Docker setup
 
-Rootless Docker bounds what such a bypass can do. The daemon runs as your user inside a user namespace, so the classic `docker run -v /:/host` escalation yields your own permissions, never root. A bypass can still reach your other rootless containers and any file you can read, which is why pi-jail refuses rootful daemons by default: there the same bypass would be root on the host.
+If rootless Docker is already installed, select and verify it:
 
-If you need true host isolation, stop pi-jail from mounting the socket at all — at which point `docker ps` / `docker exec` from inside the jail no longer work and you lose compose integration.
+```bash
+docker context use rootless
+docker info --format '{{join .SecurityOptions ","}}'  # must include name=rootless
+```
 
-## Rootless docker
+The launcher selects the endpoint in this order: `DOCKER_CONTEXT`, `DOCKER_HOST`, then the active Docker context. An environment override can take precedence over `docker context use rootless`. The launcher uses the same endpoint to check the daemon, build and run containers, and mount the socket. Remote TCP and SSH endpoints are not supported.
 
-pi-jail refuses to start against a rootful (root-owned) daemon unless you pass `--allow-rootful`, because the mounted socket would be a root-equivalent handle to the host. One-time host setup on Ubuntu 24.04 with Docker CE already installed from Docker's apt repo:
+On Ubuntu 24.04 with Docker CE installed from Docker's APT repository, a typical one-time setup is:
 
 ```bash
 sudo apt-get install -y docker-ce-rootless-extras uidmap dbus-user-session slirp4netns
-sudo systemctl disable --now docker.service docker.socket   # recommended: no root daemon at all
-dockerd-rootless-setuptool.sh install        # add --force if you keep the rootful socket around
+# Optional: stop and disable the system daemon if you don't need it.
+sudo systemctl disable --now docker.service docker.socket
+dockerd-rootless-setuptool.sh install
 sudo loginctl enable-linger "$USER"
 docker context use rootless
-docker info --format '{{join .SecurityOptions ","}}'        # must include name=rootless
-sudo gpasswd -d "$USER" docker               # docker-group membership is root; you no longer need it
 ```
 
-- The daemon socket is `$XDG_RUNTIME_DIR/docker.sock`. pi-jail follows `DOCKER_HOST` or the active docker context, so run `docker compose up -d` in that same context or the jail will not see your stack.
-- Images live in `~/.local/share/docker`; the `pi-jail` image is rebuilt there automatically on first run.
-- Inside the jail `id -u` prints 0, but that root is you: files `pi` writes are owned by your user on the host.
-- Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor. Ubuntu's `apparmor` package already ships `/etc/apparmor.d/rootlesskit` for `/usr/bin/rootlesskit`; only a rootlesskit installed elsewhere (for example the tarball install into `~/bin`) needs the profile from Docker's rootless troubleshooting page.
-- Compose projects that publish ports below 1024 need `net.ipv4.ip_unprivileged_port_start=0`. `mem_limit`/`cpus` need cgroup delegation (`Delegate=cpu cpuset io memory pids` in `/etc/systemd/system/user@.service.d/delegate.conf`). Services running as a non-root uid that write into bind mounts leave files owned by a subordinate uid.
+See Docker's [rootless setup and troubleshooting guide](https://docs.docker.com/engine/security/rootless/) if you need to keep the system daemon running or need help with AppArmor, privileged ports, or cgroup delegation.
 
-A complete, tested setup lives in [`poc/`](poc/README.md): an Incus VM with rootless Docker, two Rails compose stacks and acceptance tests for the scoping and no-root guarantees.
+## What the jail can access
 
-## Compose integration
+Pi-jail refuses rootful daemons without exception. It runs as UID/GID `0:0` inside the rootless user namespace, where container root maps to the daemon's host user, not host root. This lets Pi write to bind mounts owned by that user. The launcher also drops all Linux capabilities and sets `no-new-privileges` on the jail container.
 
-When you launch pi-jail from a directory where a `docker compose` project is already running, it:
+The Docker socket is mounted at `/var/run/docker.sock` and the standard Docker CLI is unfiltered. From inside the jail, `docker ps` can list unrelated containers on the same daemon, and Docker commands can manage its containers, images, networks, and volumes. The socket can also give code in the jail access to host files that the daemon's user can access, even if those files weren't mounted into the jail. Dropping capabilities on the jail does not restrict what the daemon can do on its behalf.
 
-1. Enumerates every container labeled with `com.docker.compose.project.working_dir=$(pwd)`.
-2. Enumerates every docker network those containers are attached to.
-3. Attaches the jail container to each of those networks (via `--network` at create time plus `docker network connect` for any extras).
+These are the launcher’s direct bind mounts, all read-write:
 
-The upshot: from inside the jail, `pi` can reach your compose services by service name (`curl http://web:3000`, `psql -h db`, …) and can `docker exec`/`docker logs` them via the shim.
+| Host path | Container path | Purpose |
+|---|---|---|
+| Current working directory | Same path | Project files and initial working directory |
+| `~/.pi/agent` | Same path | Pi settings, sessions, extensions, and credentials |
+| `~/.npm` | Same path | npm cache |
+| `~/oss/minimul-skills` | `~/.pi/agent/skills` | Optional shared skills |
+| Selected Docker socket (typically `$XDG_RUNTIME_DIR/docker.sock`) | `/var/run/docker.sock` | Full access to the selected rootless daemon |
 
-Use `-n/--network NAME` to attach the jail to additional networks beyond the auto-detected set.
-
-## How it works
-
-On first run, `pi-jail` builds a Docker image from an embedded Dockerfile (Node.js LTS on Debian Bookworm with `pi`, `gh`, and common CLI tools pre-installed) and bakes the docker shim in at `/usr/local/bin/docker`. The image also includes the `@zigai/pi-prompt-history` and `pi-vimmode` Pi packages. Subsequent runs reuse the image. If you edit the script, the image is automatically rebuilt via `md5sum` change detection.
-
-## Prerequisites
-
-- Docker running in **rootless mode** on the host (see [Rootless docker](#rootless-docker)); a rootful daemon works only with `--allow-rootful`
-- Your project's `docker compose up -d` already running in the directory you launch pi-jail from (optional, but required for service-name networking and compose-scoped docker access)
-
-## Installation
-
-```bash
-cp pi-jail ~/.local/bin/pi-jail
-chmod +x ~/.local/bin/pi-jail
-```
+If `~/oss/minimul-skills` is missing, the launcher warns and skips that mount. If the source exists and `~/.pi/agent/skills` is a symlink, the launcher moves the symlink to a unique `skills.symlink-backup.*` name before creating the mount point.
 
 ## Usage
 
-```
+```text
 pi-jail [OPTIONS] [-- ARGS...]
 
-Options:
-  -e, --env KEY=VAL    Pass an environment variable to the container (repeatable)
-  -n, --network NAME   Attach the jail container to an extra docker network (repeatable)
-  -r, --rebuild        Force rebuild of the Docker image
+  -e, --env KEY=VAL    Pass an environment variable to a new container (repeatable)
+  -n, --network NAME   Attach a new container to an extra Docker network (repeatable)
+  -r, --rebuild        Rebuild the image, allowing cached layers
       --no-cache       Rebuild without using Docker cache
-  -s, --shell          Start a bash shell instead of pi
-      --allow-rootful  Permit a rootful (root-owned) docker daemon
-  -h, --help           Show this help message
-
-Arguments after -- are passed through to pi.
+  -s, --shell          Open Bash in a running workspace jail, or start a new one
+  -h, --help           Show help
 ```
 
-### Examples
-
 ```bash
-# Run pi interactively (builds the image on first run)
-pi-jail
-
-# Pass arguments directly to pi
-pi-jail -- -p "Summarize this codebase"
-
-# Pass environment variables into the container
-pi-jail -e ANTHROPIC_API_KEY=sk-ant-... -e MY_VAR=hello
-
-# Attach to an extra docker network on top of any auto-detected compose networks
-pi-jail -n my-other-stack_default
-
-# Open a shell inside the container
+pi-jail -- -p "Summarize this codebase"   # Arguments after -- go to Pi
+pi-jail -e MY_VAR=hello
+pi-jail --network my-other-stack_default
 pi-jail --shell
-
-# Force a full image rebuild
-pi-jail --rebuild
+pi-jail --no-cache
 ```
 
-If `--shell` is used while a jail container for the same working directory is already running, the script `docker exec`s into it rather than starting a new one.
+`--shell` looks for a running jail on the selected daemon with a `com.pi-jail.workspace` label matching the current directory. If it finds one, it opens Bash there before checking the image or setting up mounts and networks. Rebuild, environment, and network options do not change the existing container. If no jail matches, it starts a new one running Bash instead of Pi.
 
-### Pi extensions
+## Ruby and image builds
 
-The prompt-history and Vim-mode packages are preinstalled in the image. To enable them, add `"npm:@zigai/pi-prompt-history"` and `"npm:pi-vimmode"` to the `packages` array in `~/.pi/agent/settings.json`. If they're already configured, no change is needed. The bundled modal editor is no longer loaded automatically.
+Pi-jail reads the `Gemfile` in the directory you launch it from without executing it. It recognizes a literal three-part Ruby version, such as `ruby '3.4.8'`, or `ruby file: '.ruby-version'` with an exact `X.Y.Z` in the adjacent file. A `.ruby-version` file on its own is not used. If there is no supported pin, the launcher uses the latest stable Ruby available when the fallback Ruby layer is built.
 
-## Configuration
+Each exact version gets a `pi-jail:ruby-X.Y.Z` image; the fallback uses `pi-jail:ruby-latest`. Ruby is installed by mise at build time and is already on `PATH` inside the container. `--rebuild` can reuse the cached Ruby layer; use `--no-cache` to refresh `ruby-latest`.
 
-### API keys
+The embedded Dockerfile uses Node.js LTS on Debian Trixie. It also includes the Docker CLI and Compose plugin (not a Docker daemon), `gh`, `mise`, `git`, `jq`, `vim`, `fd`, `rg`, `curl`, and build tools. To add APT packages, edit `CUSTOM_APT_PACKAGES` near the top of `pi-jail`; changing the script triggers a rebuild on the next launch of a new jail.
 
-`~/.pi/agent` is mounted into the container at the same path, so credentials written there are available on every run without setting environment variables.
+## Compose networking
 
-```bash
-mkdir -p ~/.pi/agent
-echo '{"openrouter":{"type":"api_key","key":"sk-or-..."}}' > ~/.pi/agent/auth.json
-chmod 600 ~/.pi/agent/auth.json
-```
-
-See the pi docs for [all providers and auth file format](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md).
-
-### Adding packages
-
-Edit `CUSTOM_APT_PACKAGES` near the top of the script:
-
-```bash
-CUSTOM_APT_PACKAGES="jq git vim fd-find ripgrep tmux sqlite3"
-```
-
-The image rebuilds automatically on the next run.
-
-## Volume mounts
-
-| Host | Container | Mode | Purpose |
-|---|---|---|---|
-| `$(pwd)` | same path | read-write | Current working directory (path-mirrored for `docker compose` compatibility) |
-| `~/.pi/agent` | same path | read-write | pi configuration, sessions, extensions, auth |
-| `~/oss/minimul-skills` | `~/.pi/agent/skills` | read-write | Shared host skills directory |
-| `~/.npm` | same path | read-write | npm cache for Pi package installs |
-| active context socket, e.g. `/run/user/1000/docker.sock` | `/var/run/docker.sock` | read-write | Rootless daemon socket, filtered by the in-container shim |
-
-All paths are mounted at their exact host paths. Under rootless Docker the container runs as uid 0, which the daemon's user namespace maps to your host uid, so mounted directories are always writable and files `pi` creates are owned by you. `HOME` is passed in explicitly so `pi` can locate `~/.pi/agent`.
-
-## Included tools
-
-The image ships with these CLI tools alongside `pi`:
-
-- `git` — version control
-- `jq` — JSON processor
-- `vim` — external editor
-- `fdfind` (also as `fd`) and `rg` — fast file and content search
-- `@zigai/pi-prompt-history` and `pi-vimmode` — Pi extensions
-- `gh` — GitHub CLI
-- `mise` — runtime version manager, installed from its signed APT repository
-- `docker` CLI (shim-filtered) and `docker compose` plugin
-- `curl`, `gnupg`, `build-essential`
-
-The image includes prebuilt Ruby **4.0.10**. Run `ruby --version` in the jail; no `mise install` or shell activation is needed. Mise also recognizes the bundled Ruby as a system install.
-
-Ruby is downloaded in its own Docker build layer, before the shim and Pi package layers. `pi-jail --rebuild` reuses that layer when its cache is valid; `--no-cache` forces a fresh download.
-
-## Testing compose integration
-
-A `docker-compose.yml` is included to verify that `pi-jail` can reach and manage compose services from inside the jail. Bring the stack up on the **host**, in the rootless docker context, first:
+Start your Compose project on the same daemon, then launch pi-jail from the project's working directory:
 
 ```bash
 docker compose up -d
+pi-jail
 ```
 
-Then launch a shell in pi-jail:
+When creating a jail, the launcher finds running containers whose `com.docker.compose.project.working_dir` label matches the launch directory and attaches the jail to their networks. This lets Pi reach services by Compose service name, for example `http://web:3000`. Add other networks with `--network NAME`. If no networks are detected or specified, the jail uses Docker's default bridge.
+
+### Smoke test
+
+From this repository, with no existing jail running for this directory, start the test service defined in [`compose.yml`](compose.yml):
 
 ```bash
-pi-jail --shell
+docker compose up -d
+./pi-jail --shell
 ```
 
-You should see a line like:
-
-```
-Attaching jail to networks: pi-jail_default
-Compose containers in scope: jail-test-web jail-docker-access-test
-```
-
-Inside the shell, verify compose-scoped docker access works:
+Inside the jail:
 
 ```bash
-# ps is force-scoped to the project label — only compose services are visible
-docker ps
-
-# exec/logs work against in-scope containers
-docker logs jail-docker-access-test
-docker exec jail-test-web wget -qO- http://127.0.0.1:8080
-
-# service-name networking works via the attached compose network
-wget -qO- http://test-web:8080
-# => OK
-
-# host-wide commands are blocked by the shim
-docker run --rm alpine sh
-# => pi-jail docker shim: refusing 'docker run' is host-wide and not allowed...
-
-docker image ls
-# => pi-jail docker shim: refusing 'docker image' is host-wide and not allowed...
+curl -fsS http://test-web:8080   # => OK
+docker ps                       # Lists all running containers on this daemon
 ```
 
-Tear down afterward from the host:
+Exit the shell and run `docker compose down` on the host. The older [`poc/`](poc/) tests expect the removed Compose-filtering shim and are not current acceptance tests for Docker access.
 
-```bash
-docker compose down
-```
+## Pi configuration
+
+Configure credentials in `~/.pi/agent/auth.json` as described in the [Pi provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md), or pass provider environment variables with `--env`. The jail can read and modify the mounted Pi configuration, including credentials.
+
+The image includes `@zigai/pi-prompt-history` and `pi-vimmode`. To enable them, add `"npm:@zigai/pi-prompt-history"` and `"npm:pi-vimmode"` to the `packages` array in `~/.pi/agent/settings.json` if they aren't already configured.
 
 ## License
 
