@@ -1,6 +1,6 @@
 # pi-jail
 
-`pi-jail` runs the [Pi coding agent](https://github.com/badlogic/pi-mono) in a rootless Docker container from your current directory. Node.js, Ruby, and the bundled tools are installed in the image, not on your host. A new jail automatically joins the networks of running Docker Compose services for that directory.
+`pi-jail` runs the [Pi coding agent](https://github.com/badlogic/pi-mono) in a rootless Docker container from your current directory. Node.js, bundled tools, and optional runtimes (`mise`, Ruby) are installed in the image, not on your host. A new jail automatically joins the networks of running Docker Compose services for that directory.
 
 **The jail has full access to the selected rootless Docker daemon.** Compose network discovery is a convenience, not an access restriction. Use pi-jail for a trusted development workflow, not to run untrusted code.
 
@@ -19,7 +19,7 @@ cd /path/to/project
 pi-jail
 ```
 
-The first run builds an image for the project's Ruby version. Later runs reuse it unless the launcher has changed or you request a rebuild. You can also run `./pi-jail` directly from this checkout.
+The first run builds the base image (`pi-jail:base`). Later runs reuse it unless the launcher has changed or you request a rebuild or update. You can also run `./pi-jail` directly from this checkout.
 
 ## Rootless Docker setup
 
@@ -72,6 +72,9 @@ pi-jail [OPTIONS] [-- ARGS...]
   -n, --network NAME   Attach a new container to an extra Docker network (repeatable)
   -r, --rebuild        Rebuild the image, allowing cached layers
       --no-cache       Rebuild without using Docker cache
+      --update-pi      Update Pi and bundled extensions without rebuilding base layers
+      --with-mise      Include mise in the image
+      --with-ruby      Include Ruby via mise in the image (implies --with-mise)
   -s, --shell          Open Bash in a running workspace jail, or start a new one
   -h, --help           Show help
 ```
@@ -81,18 +84,27 @@ pi-jail -- -p "Summarize this codebase"   # Arguments after -- go to Pi
 pi-jail -e MY_VAR=hello
 pi-jail --network my-other-stack_default
 pi-jail --shell
+pi-jail --update-pi
+pi-jail --with-mise
+pi-jail --with-ruby
 pi-jail --no-cache
 ```
 
 `--shell` looks for a running jail on the selected daemon with a `com.pi-jail.workspace` label matching the current directory. If it finds one, it opens Bash there before checking the image or setting up mounts and networks. Rebuild, environment, and network options do not change the existing container. If no jail matches, it starts a new one running Bash instead of Pi.
 
-## Ruby and image builds
+## Image variants, mise, Ruby, and updating Pi
 
-Pi-jail reads the `Gemfile` in the directory you launch it from without executing it. It recognizes a literal three-part Ruby version, such as `ruby '3.4.8'`, or `ruby file: '.ruby-version'` with an exact `X.Y.Z` in the adjacent file. A `.ruby-version` file on its own is not used. If there is no supported pin, the launcher uses the latest stable Ruby available when the fallback Ruby layer is built.
+The embedded Dockerfile uses multi-stage builds on top of Node.js LTS (Debian Trixie). The base stage includes the Docker CLI and Compose plugin (not a Docker daemon), `gh`, `git`, `jq`, `vim`, `fd`, `rg`, `shellcheck`, `curl`, and build tools. To add APT packages, edit `CUSTOM_APT_PACKAGES` near the top of `pi-jail`; changing the script triggers a rebuild on the next launch of a new jail.
 
-Each exact version gets a `pi-jail:ruby-X.Y.Z` image; the fallback uses `pi-jail:ruby-latest`. Ruby is installed by mise at build time and is already on `PATH` inside the container. `--rebuild` can reuse the cached Ruby layer; use `--no-cache` to refresh `ruby-latest`.
+`mise` and Ruby are opt-in and each lives in its own isolated stage so lower layers are reused across variants:
 
-The embedded Dockerfile uses Node.js LTS on Debian Trixie. It also includes the Docker CLI and Compose plugin (not a Docker daemon), `gh`, `mise`, `git`, `jq`, `vim`, `fd`, `rg`, `shellcheck`, `curl`, and build tools. To add APT packages, edit `CUSTOM_APT_PACKAGES` near the top of `pi-jail`; changing the script triggers a rebuild on the next launch of a new jail.
+- Default (no flags): `pi-jail:base` — base tools + Pi only.
+- `--with-mise`: `pi-jail:mise` — adds `mise` in an isolated layer on top of `base`.
+- `--with-ruby`: `pi-jail:ruby-X.Y.Z` or `pi-jail:ruby-latest` — implies `--with-mise` and adds Ruby on top of `with-mise`.
+
+When `--with-ruby` is passed, pi-jail reads the `Gemfile` in the directory you launch it from without executing it. It recognizes a literal three-part Ruby version, such as `ruby '3.4.8'`, or `ruby file: '.ruby-version'` with an exact `X.Y.Z` in the adjacent file. A `.ruby-version` file on its own is not used. If there is no supported pin, the launcher uses the latest stable Ruby available when the fallback Ruby layer is built. Ruby is installed by `mise` at build time and is already on `PATH` inside the container. `--rebuild` can reuse the cached Ruby layer; use `--no-cache` to refresh `ruby-latest`.
+
+To update Pi and its bundled extensions without rebuilding the base, `mise`, or Ruby layers, pass `--update-pi` (e.g. `pi-jail --update-pi` or `pi-jail --with-ruby --update-pi`). It busts only the final `npm install -g` layer and records the cache-bust token in an image label so subsequent `--rebuild` runs do not revert to an older cached Pi layer.
 
 ## Compose networking
 

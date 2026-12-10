@@ -8,6 +8,9 @@ HOST_PWD="$(pwd)"
 SCRIPT_PATH="$(readlink -f "$0")"
 FORCE_REBUILD=false
 NO_CACHE=false
+UPDATE_PI=false
+WITH_MISE=false
+WITH_RUBY=false
 SHELL_MODE=false
 PASSTHROUGH_ARGS=()
 ENV_VARS=()
@@ -28,6 +31,19 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-cache)
             NO_CACHE=true
+            shift
+            ;;
+        --update-pi)
+            UPDATE_PI=true
+            shift
+            ;;
+        --with-mise)
+            WITH_MISE=true
+            shift
+            ;;
+        --with-ruby)
+            WITH_RUBY=true
+            WITH_MISE=true
             shift
             ;;
         --shell|-s)
@@ -58,12 +74,17 @@ while [[ $# -gt 0 ]]; do
             echo "  -n,  --network NAME   Attach the jail container to an extra docker network (repeatable)"
             echo "  -r,  --rebuild        Force rebuild of the Docker image"
             echo "       --no-cache       Rebuild without using Docker cache"
+            echo "       --update-pi      Update pi and bundled extensions without rebuilding base layers"
+            echo "       --with-mise      Include mise in the image"
+            echo "       --with-ruby      Include Ruby via mise in the image (implies --with-mise)"
             echo "  -s,  --shell          Open Bash in the running workspace jail, or start a new one"
             echo "  -h,  --help           Show this help message"
             echo ""
             echo "Arguments after -- are passed through to pi."
             echo ""
-            echo "Ruby defaults to the exact version declared in the current directory's"
+            echo "mise and Ruby are not installed by default. Pass --with-mise to include"
+            echo "mise, or --with-ruby to include Ruby via mise. With --with-ruby, the"
+            echo "version defaults to the exact version declared in the current directory's"
             echo "Gemfile (including ruby file: '.ruby-version'), or the latest stable Ruby"
             echo "available when the fallback image is built. Use --no-cache to refresh it."
             echo ""
@@ -128,9 +149,20 @@ project_ruby_version() {
     printf '%s\n' latest
 }
 
-RUBY_VERSION=$(project_ruby_version "$HOST_PWD/Gemfile")
-IMAGE_NAME="pi-jail:ruby-$RUBY_VERSION"
-echo "Ruby: $RUBY_VERSION"
+BASE_STAGE="base"
+RUBY_VERSION=""
+if [ "$WITH_RUBY" = true ]; then
+    BASE_STAGE="with-ruby"
+    RUBY_VERSION=$(project_ruby_version "$HOST_PWD/Gemfile")
+    IMAGE_NAME="pi-jail:ruby-$RUBY_VERSION"
+    echo "Ruby: $RUBY_VERSION (with mise)"
+elif [ "$WITH_MISE" = true ]; then
+    BASE_STAGE="with-mise"
+    IMAGE_NAME="pi-jail:mise"
+    echo "Tools: mise"
+else
+    IMAGE_NAME="pi-jail:base"
+fi
 
 pi_config="$HOME/.pi/agent"
 pi_skills_source="$HOME/oss/minimul-skills"
@@ -221,14 +253,22 @@ SCRIPT_HASH=$(md5sum "$SCRIPT_PATH" | cut -d' ' -f1)
 
 # Check if rebuild is needed
 NEEDS_BUILD=false
-if ! "${DOCKER_CMD[@]}" image inspect "$IMAGE_NAME" &>/dev/null; then
+IMAGE_EXISTS=false
+if "${DOCKER_CMD[@]}" image inspect "$IMAGE_NAME" &>/dev/null; then
+    IMAGE_EXISTS=true
+fi
+
+if [ "$IMAGE_EXISTS" = false ]; then
     echo "Image '$IMAGE_NAME' not found. Building..."
     NEEDS_BUILD=true
 elif [ "$FORCE_REBUILD" = true ] || [ "$NO_CACHE" = true ]; then
     echo "Forcing rebuild of '$IMAGE_NAME'..."
     NEEDS_BUILD=true
+elif [ "$UPDATE_PI" = true ]; then
+    echo "Updating pi in '$IMAGE_NAME'..."
+    NEEDS_BUILD=true
 else
-    STORED_HASH=$("${DOCKER_CMD[@]}" image inspect "$IMAGE_NAME" --format '{{index .Config.Labels "script.hash"}}' 2>/dev/null)
+    STORED_HASH=$("${DOCKER_CMD[@]}" image inspect "$IMAGE_NAME" --format '{{index .Config.Labels "script.hash"}}' 2>/dev/null || true)
     if [ "$SCRIPT_HASH" != "$STORED_HASH" ]; then
         echo "Script changed since last build. Rebuilding '$IMAGE_NAME'..."
         NEEDS_BUILD=true
@@ -236,9 +276,21 @@ else
 fi
 
 if [ "$NEEDS_BUILD" = true ]; then
+    PI_CACHE_BUST=1
+    if [ "$UPDATE_PI" = true ]; then
+        PI_CACHE_BUST=$(date +%s)
+    elif [ "$IMAGE_EXISTS" = true ]; then
+        STORED_PI_BUST=$("${DOCKER_CMD[@]}" image inspect "$IMAGE_NAME" --format '{{index .Config.Labels "pi.cache_bust"}}' 2>/dev/null || true)
+        if [ -n "$STORED_PI_BUST" ]; then
+            PI_CACHE_BUST="$STORED_PI_BUST"
+        fi
+    fi
+
     BUILD_DIR=$(mktemp -d)
     cat > "$BUILD_DIR/Dockerfile" <<'DOCKERFILE'
-FROM node:lts-trixie
+ARG BASE_STAGE=base
+
+FROM node:lts-trixie AS base
 
 ARG CUSTOM_APT_PACKAGES
 
@@ -271,17 +323,22 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | d
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
-# Install mise from its signed APT repository. Prefer prebuilt Ruby binaries.
+FROM base AS with-mise
+
+# Install mise from its signed APT repository in its own cacheable layer.
 RUN curl -fsSL https://mise.jdx.dev/gpg-key.pub -o /etc/apt/keyrings/mise-archive-keyring.asc \
     && chmod 0644 /etc/apt/keyrings/mise-archive-keyring.asc \
     && echo "deb [signed-by=/etc/apt/keyrings/mise-archive-keyring.asc] https://mise.jdx.dev/deb stable main" > /etc/apt/sources.list.d/mise.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends mise \
     && rm -rf /var/lib/apt/lists/*
+ENV MISE_SYSTEM_DATA_DIR=/usr/local/share/mise
+
+FROM with-mise AS with-ruby
+
 # Bake one prebuilt Ruby into a cacheable layer, independent of the runtime HOME.
 ARG RUBY_VERSION=latest
-ENV MISE_RUBY_COMPILE=false \
-    MISE_SYSTEM_DATA_DIR=/usr/local/share/mise
+ENV MISE_RUBY_COMPILE=false
 RUN set -eu; \
     export MISE_DATA_DIR="$MISE_SYSTEM_DATA_DIR" MISE_CACHE_DIR=/tmp/mise-build-cache; \
     ruby_version="$RUBY_VERSION"; \
@@ -295,7 +352,10 @@ RUN set -eu; \
 ENV PATH="${MISE_SYSTEM_DATA_DIR}/ruby-default/bin:${PATH}"
 RUN ruby --version
 
+FROM ${BASE_STAGE} AS final
+
 # Install pi coding agent and the same extension packages as master.
+ARG PI_CACHE_BUST=1
 RUN npm install -g \
     @earendil-works/pi-coding-agent \
     @zigai/pi-prompt-history \
@@ -306,11 +366,16 @@ CMD ["pi"]
 DOCKERFILE
 
     BUILD_ARGS=(
+      --build-arg "BASE_STAGE=$BASE_STAGE"
       --build-arg "CUSTOM_APT_PACKAGES=$CUSTOM_APT_PACKAGES"
-      --build-arg "RUBY_VERSION=$RUBY_VERSION"
+      --build-arg "PI_CACHE_BUST=$PI_CACHE_BUST"
       --label "script.hash=$SCRIPT_HASH"
+      --label "pi.cache_bust=$PI_CACHE_BUST"
       -t "$IMAGE_NAME"
     )
+    if [ "$WITH_RUBY" = true ]; then
+        BUILD_ARGS+=(--build-arg "RUBY_VERSION=$RUBY_VERSION")
+    fi
     if [ "$NO_CACHE" = true ]; then
         BUILD_ARGS+=(--no-cache)
     fi
