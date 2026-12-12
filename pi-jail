@@ -467,6 +467,7 @@ DOCKER_ARGS=(
   -w "$HOST_PWD"
   -e HOME="$HOME"
   -e EDITOR="vim"
+  -e PI_CLIPBOARD_OSC52="1"
 )
 
 # The in-jail docker CLI and compose plugin look for the socket at the default
